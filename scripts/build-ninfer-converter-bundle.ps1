@@ -106,11 +106,17 @@ Write-Host "[5/6] Staging tools/, cookllm_convert.py, and manifest..."
 Copy-Item -Recurse -Force (Join-Path $RepoClone "tools\artifact") (Join-Path $ToolsDest "artifact")
 Copy-Item -Recurse -Force (Join-Path $RepoClone "tools\convert") (Join-Path $ToolsDest "convert")
 Copy-Item -Recurse -Force (Join-Path $RepoClone "tools\chat_templates") (Join-Path $ToolsDest "chat_templates")
-$FreqSrc = Join-Path $RepoClone "tools\freq_corpus\fixtures\ranking\ranking.train.counts.i64"
-if (Test-Path $FreqSrc) {
+$FreqSrcDir = Join-Path $RepoClone "tools\freq_corpus\fixtures\ranking"
+if (Test-Path $FreqSrcDir) {
   $FreqDestDir = Join-Path $ToolsDest "freq_corpus\fixtures\ranking"
   New-Item -ItemType Directory -Force -Path $FreqDestDir | Out-Null
-  Copy-Item -Force $FreqSrc (Join-Path $FreqDestDir "ranking.train.counts.i64")
+  $TrainCounts = Join-Path $FreqSrcDir "ranking.train.counts.i64"
+  if (Test-Path $TrainCounts) {
+    Copy-Item -Force $TrainCounts (Join-Path $FreqDestDir "ranking.train.counts.i64")
+  }
+  Get-ChildItem -Path $FreqSrcDir -Filter "*.json" -File | ForEach-Object {
+    Copy-Item -Force $_.FullName (Join-Path $FreqDestDir $_.Name)
+  }
 }
 New-Item -ItemType File -Force -Path (Join-Path $ToolsDest "__init__.py") | Out-Null
 Copy-Item -Force $WrapperSrc (Join-Path $StageDir "cookllm_convert.py")
@@ -118,7 +124,7 @@ Copy-Item -Force $WrapperSrc (Join-Path $StageDir "cookllm_convert.py")
 # Smoke check imports and CLI with isolated embedded Python
 & $PyExe (Join-Path $StageDir "cookllm_convert.py") --help | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Bundle CLI smoke check failed" }
-& $PyExe -I -c "import torch, numpy, gguf, safetensors.torch; from tools.convert import gguf_blocks, __main__; recipes = set(gguf_blocks.RECIPES); assert 'qwen3_5_dense_gguf' in recipes, sorted(recipes); print('Verified recipes:', sorted(recipes))"
+& $PyExe -I -c "import numpy as np, torch, gguf, safetensors.torch; from tools.artifact.writer import ArtifactWriter; from tools.convert import gguf_blocks, proposal, resources, __main__; recipes = set(gguf_blocks.RECIPES); assert 'qwen3_5_dense_gguf' in recipes, sorted(recipes); assert proposal.DEFAULT_RANKING.is_file(), proposal.DEFAULT_RANKING; assert proposal.DEFAULT_INCLUDE.is_file(), proposal.DEFAULT_INCLUDE; inc = proposal.load_include('auto', proposal.DEFAULT_RANKING); assert len(inc) > 0, inc; counts = np.fromfile(proposal.DEFAULT_RANKING, dtype='<i8', count=248320); assert counts.size == 248320; print('Verified recipes & proposal fixtures:', sorted(recipes), 'include:', len(inc))"
 if ($LASTEXITCODE -ne 0) { throw "Bundle import smoke check failed" }
 
 $Manifest = @{

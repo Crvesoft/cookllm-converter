@@ -1,4 +1,4 @@
-name: Build & Release NInfer Converter Bundle
+﻿name: Build & Release NInfer Converter Bundle
 
 on:
   push:
@@ -56,7 +56,7 @@ jobs:
           $py = Join-Path $extractDir "python\python.exe"
           & $py (Join-Path $extractDir "cookllm_convert.py") --help
           if ($LASTEXITCODE -ne 0) { throw "cookllm_convert.py --help failed" }
-          & $py -I -c "import torch, numpy, gguf, safetensors.torch; from tools.convert import gguf_blocks, __main__; recipes = sorted(gguf_blocks.RECIPES); print('RECIPES:', recipes); assert 'qwen3_5_dense_gguf' in recipes"
+          & $py -I -c "import numpy as np, torch, gguf, safetensors.torch; from tools.artifact.writer import ArtifactWriter; from tools.convert import gguf_blocks, proposal, resources, __main__; recipes = sorted(gguf_blocks.RECIPES); assert 'qwen3_5_dense_gguf' in recipes; assert proposal.DEFAULT_INCLUDE.is_file(); inc = proposal.load_include('auto', proposal.DEFAULT_RANKING); assert len(inc) > 0; print('RECIPES:', recipes, 'INCLUDE_IDS:', len(inc))"
           if ($LASTEXITCODE -ne 0) { throw "Isolated bundle import verification failed" }
 
       - name: Create or update GitHub Release
