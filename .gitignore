@@ -1,0 +1,6 @@
+dist-converter/
+_work/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
