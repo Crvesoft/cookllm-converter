@@ -75,7 +75,10 @@ def _reconstruct_config(gguf: Any) -> dict[str, Any]:
 
     hidden_size = int(g("embedding_length"))
     intermediate_size = int(g("feed_forward_length"))
-    num_hidden_layers = int(g("block_count"))
+    raw_blocks = int(g("block_count"))
+    # -mtp GGUFs include the extra MTP layer inside block_count (e.g. 64 text + blk.64.nextn = 65).
+    has_mtp_last = raw_blocks > 0 and f"blk.{raw_blocks - 1}.nextn.eh_proj.weight" in gguf.tensors
+    num_hidden_layers = raw_blocks - 1 if has_mtp_last else raw_blocks
     num_attention_heads = int(g("attention.head_count"))
     num_key_value_heads = int(g("attention.head_count_kv", num_attention_heads))
     head_dim = int(g("attention.key_length", 256))
