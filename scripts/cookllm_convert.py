@@ -333,6 +333,15 @@ def _reconstruct_tokenizer(gguf: Any) -> tuple[dict[str, Any], dict[str, Any], d
     return tokenizer_json, tokenizer_config, generation_config, chat_template
 
 
+def _read_num_hidden_layers(config_path: Path) -> int:
+    """Read num_hidden_layers from nested text_config or top-level config.json."""
+    raw = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    text_cfg = raw.get("text_config")
+    if isinstance(text_cfg, dict) and "num_hidden_layers" in text_cfg:
+        return int(text_cfg["num_hidden_layers"])
+    return int(raw["num_hidden_layers"])
+
+
 def _prepare_model_dir(
     gguf_path: Path,
     aux_dir: Path | None,
@@ -398,7 +407,7 @@ def _prepare_model_dir(
 
     # Check has_mtp directly from GGUF
     with open_gguf(gguf_path) as gguf:
-        num_layers = int(json.loads((work_dir / "config.json").read_text(encoding="utf-8"))["num_hidden_layers"])
+        num_layers = _read_num_hidden_layers(work_dir / "config.json")
         has_mtp = f"blk.{num_layers}.nextn.eh_proj.weight" in gguf.tensors
 
     return work_dir, has_mtp
@@ -488,7 +497,7 @@ def main(argv: list[str] | None = None) -> int:
         # Double-check MTP presence if requested
         if args.include_mtp and not detected_mtp:
             with open_gguf(gguf_path) as gguf:
-                num_layers = int(json.loads((model_dir / "config.json").read_text(encoding="utf-8"))["num_hidden_layers"])
+                num_layers = _read_num_hidden_layers(model_dir / "config.json")
                 detected_mtp = f"blk.{num_layers}.nextn.eh_proj.weight" in gguf.tensors
 
         components = ["text"]
