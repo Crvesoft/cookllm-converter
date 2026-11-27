@@ -427,7 +427,8 @@ def _resolve_recipe(requested: str) -> str:
 
 
 def _hook_pipeline_progress() -> None:
-    """Wrap `tools.convert.pipeline.convert` so tensor-level progress emits [COOKLLM_PROGRESS]."""
+    """Wrap `tools.convert.pipeline.convert` (and `__main__.convert` alias) for [COOKLLM_PROGRESS]."""
+    from tools.convert import __main__ as main_mod
     from tools.convert import pipeline as pipeline_mod
 
     orig_convert = pipeline_mod.convert
@@ -439,7 +440,7 @@ def _hook_pipeline_progress() -> None:
             if orig_progress is not None:
                 orig_progress(index, total, job)
             label = job.parameters[0] if getattr(job, "parameters", None) else job.spec.id
-            pct = 10 + (88.0 * (index + 1) / max(1, total))
+            pct = 10 + (87.0 * index / max(1, total))
             emit_progress(
                 "convert",
                 pct,
@@ -450,9 +451,20 @@ def _hook_pipeline_progress() -> None:
 
         kwargs["progress"] = progress_hook
         emit_progress("prepare", 8, "Planning NInfer v3 artifact layout...")
-        return orig_convert(model, recipe, output, **kwargs)
+        result = orig_convert(model, recipe, output, **kwargs)
+        total_weights = len(getattr(recipe, "weights", ()) or ())
+        emit_progress(
+            "convert",
+            97,
+            "Finalizing .ninfer package...",
+            current=total_weights,
+            total=total_weights,
+        )
+        return result
 
     pipeline_mod.convert = wrapped_convert
+    # tools.convert.__main__ binds `from .pipeline import convert` at import time
+    main_mod.convert = wrapped_convert
 
 
 def main(argv: list[str] | None = None) -> int:
