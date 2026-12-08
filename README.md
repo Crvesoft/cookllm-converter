@@ -22,7 +22,7 @@ Open **Lab → Model Format Converter** and download/update the unified bundle d
 ### Local Build
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\build-ninfer-converter-bundle.ps1 -Version "v1.2.0"
+powershell -ExecutionPolicy Bypass -File scripts\build-converter-bundle.ps1 -Version "v1.2.0"
 ```
 
 Artifacts are written to `dist-converter/`:

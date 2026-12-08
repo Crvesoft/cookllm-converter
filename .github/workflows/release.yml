@@ -40,7 +40,7 @@ jobs:
       - name: Build standalone unified converter bundle
         shell: pwsh
         run: |
-          & .\scripts\build-ninfer-converter-bundle.ps1 -Version "$env:RELEASE_TAG" -OutDir ".\dist-converter"
+          & .\scripts\build-converter-bundle.ps1 -Version "$env:RELEASE_TAG" -OutDir ".\dist-converter"
 
       - name: Verify bundle archive contents
         shell: pwsh
