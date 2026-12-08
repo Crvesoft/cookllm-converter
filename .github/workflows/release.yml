@@ -1,4 +1,4 @@
-﻿name: Build & Release NInfer Converter Bundle
+﻿name: Build & Release CookLLM Converter Bundle
 
 on:
   push:
@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release tag version (e.g. v1.1.0)'
+        description: 'Release tag version (e.g. v1.2.0)'
         required: true
-        default: 'v1.1.0'
+        default: 'v1.2.0'
         type: string
 
 permissions:
@@ -37,7 +37,7 @@ jobs:
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "Target release tag: $tag"
 
-      - name: Build standalone converter bundle
+      - name: Build standalone unified converter bundle
         shell: pwsh
         run: |
           & .\scripts\build-ninfer-converter-bundle.ps1 -Version "$env:RELEASE_TAG" -OutDir ".\dist-converter"
@@ -45,8 +45,8 @@ jobs:
       - name: Verify bundle archive contents
         shell: pwsh
         run: |
-          $zip = "dist-converter\cookllm-ninfer-converter-win-x64.zip"
-          $sha = "dist-converter\cookllm-ninfer-converter-win-x64.zip.sha256"
+          $zip = "dist-converter\cookllm-converter-win-x64.zip"
+          $sha = "dist-converter\cookllm-converter-win-x64.zip.sha256"
           if (!(Test-Path $zip) -or !(Test-Path $sha)) {
             throw "Missing expected output files in dist-converter/"
           }
@@ -56,8 +56,14 @@ jobs:
           $py = Join-Path $extractDir "python\python.exe"
           & $py (Join-Path $extractDir "cookllm_convert.py") --help
           if ($LASTEXITCODE -ne 0) { throw "cookllm_convert.py --help failed" }
-          & $py -I -c "import sys; sys.path.insert(0, r'$extractDir'); import numpy as np, torch, gguf, safetensors.torch, cookllm_dense_gguf; cookllm_dense_gguf.register(); from tools.artifact.writer import ArtifactWriter; from tools.convert import gguf_blocks, qwen4_exp_gguf, qwen4_exp_ngram, proposal, resources, __main__; assert 'qwen3_5_dense_gguf' in gguf_blocks.RECIPES; assert 'qwen4_gguf' in qwen4_exp_gguf.RECIPES; assert proposal.DEFAULT_INCLUDE.is_file(); inc = proposal.load_include('auto', proposal.DEFAULT_RANKING); assert len(inc) > 0; print('DENSE:', sorted(gguf_blocks.RECIPES), 'QWEN4:', sorted(qwen4_exp_gguf.RECIPES), 'INCLUDE_IDS:', len(inc))"
-          if ($LASTEXITCODE -ne 0) { throw "Isolated bundle import verification failed" }
+          & $py (Join-Path $extractDir "cookllm_convert_basalt.py") --help
+          if ($LASTEXITCODE -ne 0) { throw "cookllm_convert_basalt.py --help failed" }
+          & $py -I -c "import sys; sys.path.insert(0, r'$extractDir'); import numpy as np, torch, gguf, safetensors.torch, regex, cookllm_dense_gguf; cookllm_dense_gguf.register(); from tools.artifact.writer import ArtifactWriter; from tools.convert import gguf_blocks, qwen4_exp_gguf, qwen4_exp_ngram, proposal, resources, __main__; assert 'qwen3_5_dense_gguf' in gguf_blocks.RECIPES; assert 'qwen4_gguf' in qwen4_exp_gguf.RECIPES; assert proposal.DEFAULT_INCLUDE.is_file(); inc = proposal.load_include('auto', proposal.DEFAULT_RANKING); assert len(inc) > 0; print('NINFER OK:', sorted(gguf_blocks.RECIPES), sorted(qwen4_exp_gguf.RECIPES), 'INCLUDE_IDS:', len(inc))"
+          if ($LASTEXITCODE -ne 0) { throw "Isolated NInfer bundle import verification failed" }
+          $basaltTools = Join-Path $extractDir "basalt\tools"
+          $basaltConv = Join-Path $basaltTools "convert"
+          & $py -I -c "import sys; sys.path.insert(0, r'$basaltConv'); sys.path.insert(0, r'$basaltTools'); import arch, model_sections, hc8, inkling2_gguf, pack_vision, model_file, gguf_reader, gguf_writer, ggufq, tokenizer; assert arch.for_architecture('qwen4exp').name == 'qwen4exp'; assert arch.for_architecture('deepseek41').name == 'deepseek41'; assert arch.for_architecture('hy_v4_flash').name == 'hy4flash'; assert arch.for_architecture('glm5-next').name == 'glm5next'; print('BASALT OK:', sorted(arch.REGISTRY))"
+          if ($LASTEXITCODE -ne 0) { throw "Isolated Basalt bundle import verification failed" }
 
       - name: Create or update GitHub Release
         shell: pwsh
@@ -65,8 +71,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = $env:RELEASE_TAG
-          $zip = "dist-converter/cookllm-ninfer-converter-win-x64.zip"
-          $sha = "dist-converter/cookllm-ninfer-converter-win-x64.zip.sha256"
+          $zip = "dist-converter/cookllm-converter-win-x64.zip"
+          $sha = "dist-converter/cookllm-converter-win-x64.zip.sha256"
 
           if ("${{ github.event_name }}" -ne "push") {
             git config user.name "github-actions[bot]"
@@ -80,13 +86,14 @@ jobs:
 
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
           @(
-            "CookLLM standalone **GGUF -> NInfer v3** converter runtime bundle (``$tag``)."
+            "CookLLM unified standalone **GGUF -> NInfer v3 (.ninfer) & Basalt (.basalt)** converter runtime bundle (``$tag``)."
             ""
             "- Platform: Windows x64"
-            "- Supported GGUFs: **Qwen4-35B-A3B (MoE)** / **Qwen3.8-Flash-Next (MoE)** (``qwen4_gguf``) + **Qwen3.5 / Qwen3.6 / Qwen3.8 Dense** (``qwen3_8_27b_gguf`` / ``qwen3_5_dense_gguf``)"
-            "- Embedded Runtime: Python 3.11.9 + CPU PyTorch + numpy + gguf + safetensors"
-            "- Upstream Converter: ``iamwavecut/ninfer-all`` (``7ca9e87``)"
-            "- Integrity: verify ``cookllm-ninfer-converter-win-x64.zip`` with ``cookllm-ninfer-converter-win-x64.zip.sha256``"
+            "- **NInfer v3 (``.ninfer``)**: Qwen4-35B-A3B / Qwen3.8-Flash-Next (MoE, ``qwen4_gguf``) + Qwen3.5 / Qwen3.6 / Qwen3.8 Dense (``qwen3_8_27b_gguf`` / ``qwen3_5_dense_gguf``)"
+            "- **Basalt (``.basalt``)**: Qwen4-35B-A3B / Qwen3.8-Flash-Next (``qwen4exp``), DeepSeek-V4.1-Flash (``deepseek41``), Hy4-flash (``hy_v4_flash``), GLM-5.3-Flash (``glm5-next``), Inkling 2 (``inkling2_loop``)"
+            "- Shared Embedded Runtime: Python 3.11.9 + CPU PyTorch + numpy + gguf + safetensors + regex"
+            "- Upstreams: ``iamwavecut/ninfer-all`` (``7ca9e87``) + ``jesdga95/basalt`` (``b22da87``)"
+            "- Integrity: verify ``cookllm-converter-win-x64.zip`` with ``cookllm-converter-win-x64.zip.sha256``"
           ) | Set-Content -Path $notesFile -Encoding utf8
 
           gh release view $tag *> $null
@@ -94,5 +101,5 @@ jobs:
             gh release upload $tag $zip $sha --clobber
             gh release edit $tag --latest --notes-file $notesFile
           } else {
-            gh release create $tag $zip $sha --title "CookLLM NInfer Converter $tag" --latest --notes-file $notesFile
+            gh release create $tag $zip $sha --title "CookLLM Converter $tag" --latest --notes-file $notesFile
           }
