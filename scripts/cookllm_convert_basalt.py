@@ -69,6 +69,26 @@ def die(msg: str) -> None:
     raise SystemExit(1)
 
 
+def _gguf_has_ngram_table(path: Path) -> bool:
+    try:
+        from gguf_reader import GGUFFile
+        g = GGUFFile(path)
+        return any(
+            t.name in ("per_layer_token_embd.weight", "engram.weight")
+            or "per_layer_token_embd" in t.name
+            for t in g.tensors
+        )
+    except Exception:
+        return False
+
+
+def _same_file_safe(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return a.resolve() == b.resolve()
+
+
 def resolve_gguf_inputs(gguf_args: list[str], ngram_arg: str | None) -> list[Path]:
     raw_paths = [Path(p).resolve() for p in gguf_args if p and p.strip()]
     if not raw_paths:
@@ -78,12 +98,10 @@ def resolve_gguf_inputs(gguf_args: list[str], ngram_arg: str | None) -> list[Pat
             die(f"找不到源 GGUF 文件：{p}")
 
     resolved: list[Path] = []
-    seen: set[Path] = set()
 
     def add_unique(p: Path) -> None:
         rp = p.resolve()
-        if rp not in seen:
-            seen.add(rp)
+        if not any(_same_file_safe(rp, existing) for existing in resolved):
             resolved.append(rp)
 
     if len(raw_paths) == 1:
@@ -105,7 +123,17 @@ def resolve_gguf_inputs(gguf_args: list[str], ngram_arg: str | None) -> list[Pat
         ngram_path = Path(ngram_arg.strip()).resolve()
         if not ngram_path.is_file():
             die(f"找不到 N-gram / Engram 嵌入表文件：{ngram_path}")
-        add_unique(ngram_path)
+        if not any(_same_file_safe(ngram_path, existing) for existing in resolved):
+            # 若自动展开的分卷中已包含单独承载 N-gram 表的尾卷（例如硬链接的 00002-of-00002.gguf），
+            # 用用户显式指定的 ngram_path 替换之，避免把 N-gram 表重复传成第 3 个分卷导致 split.count 校验失败。
+            replaced = False
+            for idx in range(len(resolved) - 1, 0, -1):
+                if _gguf_has_ngram_table(resolved[idx]):
+                    resolved[idx] = ngram_path
+                    replaced = True
+                    break
+            if not replaced:
+                resolved.append(ngram_path)
 
     return resolved
 
