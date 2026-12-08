@@ -11,6 +11,7 @@ updates on stdout, and surfaces clear `[COOKLLM_ERROR]` diagnostics on stderr.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import re
@@ -18,7 +19,9 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
+import types
 import uuid
 from pathlib import Path
 
@@ -203,7 +206,103 @@ def extract_error(stderr_lines: list[str], ret: int, fallback_prefix: str) -> st
     return f"{fallback_prefix}（退出码 {ret}）"
 
 
+QWEN4_NATIVE_PROJ_SUFFIXES = (
+    ".attn_qkv.weight",
+    ".attn_gate.weight",
+    ".ssm_out.weight",
+    ".attn_q.weight",
+    ".attn_k.weight",
+    ".attn_v.weight",
+    ".attn_output.weight",
+    ".ffn_gate_shexp.weight",
+    ".ffn_up_shexp.weight",
+    ".ffn_down_shexp.weight",
+    ".ffn_gate.weight",
+    ".ffn_up.weight",
+    ".ffn_down.weight",
+)
+
+
+def run_basalt_child_with_q8_compat(basalt_argv: list[str]) -> None:
+    """Run upstream basalt `convert.py` in-process inside a child worker, quantizing
+    unquantized (BF16/F16/F32) qwen4exp attention/FFN projection weights (e.g.
+    ISTA-DASLab GSQ-RCO BF16 attn_k/attn_v) to Q8_0 so Basalt's native MMVQ &
+    verify CUDA graphs can load the resulting `.basalt` pack."""
+    convert_dir = BASALT_TOOLS / "convert"
+    for p in (str(convert_dir), str(BASALT_TOOLS)):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+    import numpy as np  # noqa: E402
+    import arch.qwen4exp as qwen4exp_mod  # noqa: E402
+    import convert as basalt_convert  # noqa: E402
+    import model_sections as S  # noqa: E402
+
+    orig_split_source = qwen4exp_mod.Qwen4Exp.split_source
+
+    with tempfile.TemporaryDirectory(prefix="cookllm-basalt-q8-") as tmp_dir:
+        side_path = Path(tmp_dir) / "cookllm_proj_q8_0.bin"
+
+        def patched_split_source(self, model, kv):
+            orig_split_source(self, model, kv)
+            targets: list[str] = []
+            for name, (_g, t, _p) in model.where.items():
+                if not name.startswith("blk.") or not name.endswith(QWEN4_NATIVE_PROJ_SUFFIXES):
+                    continue
+                if t.type_name not in ("BF16", "F16", "F32"):
+                    continue
+                if len(t.shape) != 2 or t.shape[0] <= 0 or (t.shape[0] % 32) != 0:
+                    continue
+                targets.append(name)
+
+            if not targets:
+                return
+
+            targets.sort()
+            side_g = types.SimpleNamespace(data_start=0, metadata={}, tensors=[])
+            offset = 0
+            converted = 0
+            with side_path.open("wb") as fh:
+                for name in targets:
+                    _g, t, _p = model.where[name]
+                    raw = model.bytes(name)
+                    values = S._dequantize(raw, t.type_name)
+                    if not np.isfinite(values).all():
+                        raise S.ConvertError(f"{name}: non-finite values cannot be quantized to Q8_0")
+                    q8_bytes = S.q8_0(values)
+                    new_t = dataclasses.replace(t, type_id=8, type_name="Q8_0", offset=offset)
+                    expected = new_t.expected_bytes()
+                    if expected is None or len(q8_bytes) != expected:
+                        raise S.ConvertError(
+                            f"{name}: Q8_0 byte size mismatch (got {len(q8_bytes)}, expected {expected})"
+                        )
+                    fh.write(q8_bytes)
+                    offset += len(q8_bytes)
+                    pad = (-offset) % 32
+                    if pad:
+                        fh.write(b"\x00" * pad)
+                        offset += pad
+                    model.where[name] = (side_g, new_t, side_path)
+                    converted += 1
+
+            model.paths.append(side_path)
+            model.files.append(side_g)
+            print(
+                f"note: quantized {converted} unquantized (BF16/F16/F32) projection tensors to Q8_0 "
+                f"(--quantize-bf16-proj-q8)",
+                flush=True,
+            )
+
+        qwen4exp_mod.Qwen4Exp.split_source = patched_split_source
+        sys.argv = [str(BASALT_CONVERT_PY), *basalt_argv]
+        basalt_convert.main()
+
+
 def main() -> None:
+    if len(sys.argv) >= 2 and sys.argv[1] == "--_basalt-child-q8":
+        run_basalt_child_with_q8_compat(sys.argv[2:])
+        return
+
     ap = argparse.ArgumentParser(description="CookLLM GGUF -> Basalt (.basalt) converter wrapper")
     ap.add_argument("--gguf", action="append", required=True, help="Source GGUF shard(s)")
     ap.add_argument("--out", required=True, help="Target .basalt output path")
@@ -217,6 +316,11 @@ def main() -> None:
     ap.add_argument("--dfly", default="", help="Optional DFly 2 drafter safetensors file (hy_v4_flash)")
     ap.add_argument("--name", default="", help="Display name stored in pack metadata")
     ap.add_argument("--compat-bf16", action="store_true", help="Convert non-native small projections to BF16")
+    ap.add_argument(
+        "--quantize-bf16-proj-q8",
+        action="store_true",
+        help="Quantize unquantized (BF16/F16/F32) qwen4exp attention/FFN projections to Q8_0 for Basalt NativeDense compatibility",
+    )
     ap.add_argument("--force", action="store_true", help="Overwrite existing output file")
     args = ap.parse_args()
 
@@ -254,7 +358,11 @@ def main() -> None:
             if not dfly_path.is_file():
                 die(f"找不到 DFly 2 草稿权重文件：{dfly_path}")
 
-    cmd = [sys.executable, "-u", str(BASALT_CONVERT_PY)]
+    use_q8_compat = bool(args.quantize_bf16_proj_q8 and arch_lower == "qwen4exp")
+    if use_q8_compat:
+        cmd = [sys.executable, "-u", str(Path(__file__).resolve()), "--_basalt-child-q8"]
+    else:
+        cmd = [sys.executable, "-u", str(BASALT_CONVERT_PY)]
     for p in gguf_inputs:
         cmd.extend(["--gguf", str(p)])
     cmd.extend(["--out", str(out_path)])
