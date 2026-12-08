@@ -7,23 +7,16 @@
   Downloads:
     1. Official Python 3.11.9 Windows embeddable x64 zip + get-pip.py
     2. CPU-only PyTorch (`torch`), `numpy`, `gguf`, and `safetensors` wheels
-    3. `iamwavecut/ninfer-all` (pinned commit `5fe3107796c050d5ab6e7c0e23f0a921958914e3`)
-       with `kvmem/kvmem` `backends/patches/ninfer-converter-2026-11-25.patch` applied to `tools/`
-    4. `scripts/cookllm_convert.py` from CookLLM
+    3. `iamwavecut/ninfer-all` (pinned commit `7ca9e879ab27ce3bc2067d202ec1e0bc444c4f18`,
+       supporting Qwen4-35B-A3B MoE `qwen4_gguf` and Qwen3.8-27B Dense `qwen3_8_27b_gguf`)
+    4. `scripts/cookllm_convert.py` + `scripts/cookllm_dense_gguf.py` (dynamic Qwen3.5 dense support)
 
   Outputs in `-OutDir` (default `.\dist-converter`):
     - `cookllm-ninfer-converter-win-x64.zip`
     - `cookllm-ninfer-converter-win-x64.zip.sha256`
-
-.EXAMPLE
-  powershell -ExecutionPolicy Bypass -File scripts\build-ninfer-converter-bundle.ps1 -Version "v1.0.0"
-
-.NOTES
-  You can also run this script inside a `windows-latest` GitHub Actions workflow in your converter repo
-  to automatically publish `cookllm-ninfer-converter-win-x64.zip` + `.sha256` on tag push (`v*`).
 #>
 param(
-  [string]$Version = "v1.0.0",
+  [string]$Version = "v1.1.0",
   [string]$OutDir = ".\dist-converter",
   [string]$PythonVersion = "3.11.9",
   [string]$TorchIndexUrl = "https://download.pytorch.org/whl/cpu"
@@ -32,16 +25,19 @@ param(
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
-$NinferAllCommit = "5fe3107796c050d5ab6e7c0e23f0a921958914e3"
+$NinferAllCommit = "7ca9e879ab27ce3bc2067d202ec1e0bc444c4f18"
 $NinferAllRepo = "https://github.com/iamwavecut/ninfer-all.git"
-$KvmemPatchUrl = "https://raw.githubusercontent.com/kvmem/kvmem/master/backends/patches/ninfer-converter-2026-11-25.patch"
 $PythonEmbedUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
 $GetPipUrl = "https://bootstrap.pypa.io/get-pip.py"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $WrapperSrc = Join-Path $ScriptDir "cookllm_convert.py"
+$DenseRecipeSrc = Join-Path $ScriptDir "cookllm_dense_gguf.py"
 if (!(Test-Path $WrapperSrc)) {
   throw "Missing $WrapperSrc"
+}
+if (!(Test-Path $DenseRecipeSrc)) {
+  throw "Missing $DenseRecipeSrc"
 }
 
 $OutAbs = [System.IO.Path]::GetFullPath($OutDir)
@@ -53,7 +49,7 @@ $ToolsDest = Join-Path $StageDir "tools"
 if (Test-Path $WorkDir) { Remove-Item -Recurse -Force $WorkDir }
 New-Item -ItemType Directory -Force -Path $OutAbs, $WorkDir, $StageDir, $PyDir, $ToolsDest | Out-Null
 
-Write-Host "[1/6] Downloading Python $PythonVersion embeddable zip..."
+Write-Host "[1/5] Downloading Python $PythonVersion embeddable zip..."
 $PyZip = Join-Path $WorkDir "python-embed.zip"
 Invoke-WebRequest -Uri $PythonEmbedUrl -OutFile $PyZip
 Expand-Archive -Path $PyZip -DestinationPath $PyDir -Force
@@ -71,7 +67,7 @@ $PyExe = Join-Path $PyDir "python.exe"
 $GetPip = Join-Path $WorkDir "get-pip.py"
 Invoke-WebRequest -Uri $GetPipUrl -OutFile $GetPip
 
-Write-Host "[2/6] Bootstrapping pip and installing torch (CPU), numpy, gguf, safetensors..."
+Write-Host "[2/5] Bootstrapping pip and installing torch (CPU), numpy, gguf, safetensors..."
 & $PyExe $GetPip --no-warn-script-location
 if ($LASTEXITCODE -ne 0) { throw "get-pip failed" }
 
@@ -84,7 +80,7 @@ if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
 Get-ChildItem -Path $PyDir -Recurse -Include "__pycache__" -Directory | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 Get-ChildItem -Path (Join-Path $PyDir "Lib\site-packages\torch") -Include "test", "include" -Directory -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 
-Write-Host "[3/6] Fetching iamwavecut/ninfer-all @ $NinferAllCommit..."
+Write-Host "[3/5] Fetching iamwavecut/ninfer-all @ $NinferAllCommit..."
 $RepoClone = Join-Path $WorkDir "ninfer-all"
 git init $RepoClone | Out-Null
 Push-Location $RepoClone
@@ -92,17 +88,11 @@ try {
   git remote add origin $NinferAllRepo
   git fetch --depth 1 origin $NinferAllCommit
   git checkout FETCH_HEAD
-
-  Write-Host "[4/6] Applying kvmem ninfer-converter patch to tools/..."
-  $PatchFile = Join-Path $WorkDir "ninfer-converter.patch"
-  Invoke-WebRequest -Uri $KvmemPatchUrl -OutFile $PatchFile
-  git apply --include="tools/*" $PatchFile
-  if ($LASTEXITCODE -ne 0) { throw "git apply failed on tools/*" }
 } finally {
   Pop-Location
 }
 
-Write-Host "[5/6] Staging tools/, cookllm_convert.py, and manifest..."
+Write-Host "[4/5] Staging tools/, cookllm_convert.py, cookllm_dense_gguf.py, and manifest..."
 Copy-Item -Recurse -Force (Join-Path $RepoClone "tools\artifact") (Join-Path $ToolsDest "artifact")
 Copy-Item -Recurse -Force (Join-Path $RepoClone "tools\convert") (Join-Path $ToolsDest "convert")
 Copy-Item -Recurse -Force (Join-Path $RepoClone "tools\chat_templates") (Join-Path $ToolsDest "chat_templates")
@@ -120,25 +110,26 @@ if (Test-Path $FreqSrcDir) {
 }
 New-Item -ItemType File -Force -Path (Join-Path $ToolsDest "__init__.py") | Out-Null
 Copy-Item -Force $WrapperSrc (Join-Path $StageDir "cookllm_convert.py")
+Copy-Item -Force $DenseRecipeSrc (Join-Path $StageDir "cookllm_dense_gguf.py")
 
 # Smoke check imports and CLI with isolated embedded Python
 & $PyExe (Join-Path $StageDir "cookllm_convert.py") --help | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Bundle CLI smoke check failed" }
-& $PyExe -I -c "import numpy as np, torch, gguf, safetensors.torch; from tools.artifact.writer import ArtifactWriter; from tools.convert import gguf_blocks, proposal, resources, __main__; recipes = set(gguf_blocks.RECIPES); assert 'qwen3_5_dense_gguf' in recipes, sorted(recipes); assert proposal.DEFAULT_RANKING.is_file(), proposal.DEFAULT_RANKING; assert proposal.DEFAULT_INCLUDE.is_file(), proposal.DEFAULT_INCLUDE; inc = proposal.load_include('auto', proposal.DEFAULT_RANKING); assert len(inc) > 0, inc; counts = np.fromfile(proposal.DEFAULT_RANKING, dtype='<i8', count=248320); assert counts.size == 248320; print('Verified recipes & proposal fixtures:', sorted(recipes), 'include:', len(inc))"
+& $PyExe -I -c "import sys; sys.path.insert(0, r'$StageDir'); import numpy as np, torch, gguf, safetensors.torch, cookllm_dense_gguf; cookllm_dense_gguf.register(); from tools.artifact.writer import ArtifactWriter; from tools.convert import gguf_blocks, qwen4_exp_gguf, qwen4_exp_ngram, proposal, resources, __main__; assert 'qwen3_5_dense_gguf' in gguf_blocks.RECIPES; assert 'qwen3_8_27b_gguf' in gguf_blocks.RECIPES; assert 'qwen4_gguf' in qwen4_exp_gguf.RECIPES; assert proposal.DEFAULT_RANKING.is_file(); assert proposal.DEFAULT_INCLUDE.is_file(); inc = proposal.load_include('auto', proposal.DEFAULT_RANKING); assert len(inc) > 0; counts = np.fromfile(proposal.DEFAULT_RANKING, dtype='<i8', count=248320); assert counts.size == 248320; print('Verified recipes:', sorted(gguf_blocks.RECIPES), sorted(qwen4_exp_gguf.RECIPES), 'include:', len(inc))"
 if ($LASTEXITCODE -ne 0) { throw "Bundle import smoke check failed" }
 
 $Manifest = @{
-  version       = $Version
-  platform      = "windows-x64"
-  upstreamRepo  = "iamwavecut/ninfer-all"
+  version        = $Version
+  platform       = "windows-x64"
+  upstreamRepo   = "iamwavecut/ninfer-all"
   upstreamCommit = $NinferAllCommit
-  kvmemPatch    = "ninfer-converter-2026-11-25.patch"
-  pythonVersion = $PythonVersion
-  builtAt       = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+  pythonVersion  = $PythonVersion
+  supportsQwen4  = $true
+  builtAt        = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 } | ConvertTo-Json -Depth 4
 Set-Content -Path (Join-Path $StageDir "bundle-manifest.json") -Value $Manifest -Encoding UTF8
 
-Write-Host "[6/6] Compressing bundle zip and computing SHA-256..."
+Write-Host "[5/5] Compressing bundle zip and computing SHA-256..."
 $ZipName = "cookllm-ninfer-converter-win-x64.zip"
 $ZipPath = Join-Path $OutAbs $ZipName
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }

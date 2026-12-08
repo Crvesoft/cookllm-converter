@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release tag version (e.g. v1.0.0)'
+        description: 'Release tag version (e.g. v1.1.0)'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.1.0'
         type: string
 
 permissions:
@@ -56,7 +56,7 @@ jobs:
           $py = Join-Path $extractDir "python\python.exe"
           & $py (Join-Path $extractDir "cookllm_convert.py") --help
           if ($LASTEXITCODE -ne 0) { throw "cookllm_convert.py --help failed" }
-          & $py -I -c "import numpy as np, torch, gguf, safetensors.torch; from tools.artifact.writer import ArtifactWriter; from tools.convert import gguf_blocks, proposal, resources, __main__; recipes = sorted(gguf_blocks.RECIPES); assert 'qwen3_5_dense_gguf' in recipes; assert proposal.DEFAULT_INCLUDE.is_file(); inc = proposal.load_include('auto', proposal.DEFAULT_RANKING); assert len(inc) > 0; print('RECIPES:', recipes, 'INCLUDE_IDS:', len(inc))"
+          & $py -I -c "import sys; sys.path.insert(0, r'$extractDir'); import numpy as np, torch, gguf, safetensors.torch, cookllm_dense_gguf; cookllm_dense_gguf.register(); from tools.artifact.writer import ArtifactWriter; from tools.convert import gguf_blocks, qwen4_exp_gguf, qwen4_exp_ngram, proposal, resources, __main__; assert 'qwen3_5_dense_gguf' in gguf_blocks.RECIPES; assert 'qwen4_gguf' in qwen4_exp_gguf.RECIPES; assert proposal.DEFAULT_INCLUDE.is_file(); inc = proposal.load_include('auto', proposal.DEFAULT_RANKING); assert len(inc) > 0; print('DENSE:', sorted(gguf_blocks.RECIPES), 'QWEN4:', sorted(qwen4_exp_gguf.RECIPES), 'INCLUDE_IDS:', len(inc))"
           if ($LASTEXITCODE -ne 0) { throw "Isolated bundle import verification failed" }
 
       - name: Create or update GitHub Release
@@ -83,8 +83,9 @@ jobs:
             "CookLLM standalone **GGUF -> NInfer v3** converter runtime bundle (``$tag``)."
             ""
             "- Platform: Windows x64"
+            "- Supported GGUFs: **Qwen4-35B-A3B (MoE)** / **Qwen3.8-Flash-Next (MoE)** (``qwen4_gguf``) + **Qwen3.5 / Qwen3.6 / Qwen3.8 Dense** (``qwen3_8_27b_gguf`` / ``qwen3_5_dense_gguf``)"
             "- Embedded Runtime: Python 3.11.9 + CPU PyTorch + numpy + gguf + safetensors"
-            "- Upstream Converter: ``iamwavecut/ninfer-all`` + ``kvmem/kvmem`` dense GGUF patch"
+            "- Upstream Converter: ``iamwavecut/ninfer-all`` (``7ca9e87``)"
             "- Integrity: verify ``cookllm-ninfer-converter-win-x64.zip`` with ``cookllm-ninfer-converter-win-x64.zip.sha256``"
           ) | Set-Content -Path $notesFile -Encoding utf8
 
