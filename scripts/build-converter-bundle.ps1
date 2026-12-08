@@ -19,7 +19,7 @@
     - `cookllm-converter-win-x64.zip.sha256`
 #>
 param(
-  [string]$Version = "v1.2.0",
+  [string]$Version = "v1.2.1",
   [string]$OutDir = ".\dist-converter",
   [string]$PythonVersion = "3.11.9",
   [string]$TorchIndexUrl = "https://download.pytorch.org/whl/cpu"

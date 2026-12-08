@@ -3,9 +3,10 @@
 
 Invokes the bundled upstream `jesdga95/basalt` `tools/convert/convert.py` in an
 isolated child process (so Windows multiprocessing.Pool works reliably),
-expands split GGUF shards + optional standalone N-gram/Engram shards, emits
-structured `[COOKLLM_PROGRESS]` updates on stdout, and surfaces clear
-`[COOKLLM_ERROR]` diagnostics on stderr.
+expands split GGUF shards + optional standalone N-gram/Engram shards, optionally
+attaches a DFlash 2 (`--dflash2`) or DFly 2 (`--dfly`) speculative drafter
+directly into the resulting `.basalt` pack, emits structured `[COOKLLM_PROGRESS]`
+updates on stdout, and surfaces clear `[COOKLLM_ERROR]` diagnostics on stderr.
 """
 from __future__ import annotations
 
@@ -13,10 +14,12 @@ import argparse
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import threading
+import uuid
 from pathlib import Path
 
 BUNDLE_ROOT = Path(__file__).resolve().parent
@@ -36,14 +39,14 @@ SECTION_PROGRESS: list[tuple[str, int, str]] = [
     ("experts.layout", 60, "已写入专家路由布局"),
     ("experts", 58, "已写入 MoE 专家权重分区"),
     ("gguf", 82, "已写入主体量化张量分区"),
-    ("engram", 88, "已写入 Engram / N-gram 嵌入表"),
-    ("mtp/", 91, "已写入原生 MTP 投机层"),
-    ("hc8", 93, "已生成 Hyper-Connection 量化表"),
-    ("vision/", 95, "已打包视觉投影模型"),
-    ("dspark/", 96, "已打包 DSpark 投机草稿"),
-    ("dfly", 96, "已打包 DFly 投机草稿"),
-    ("dflash2", 96, "已打包 DFlash2 投机草稿"),
-    ("meta", 98, "正在写入元数据与校验摘要..."),
+    ("engram", 86, "已写入 Engram / N-gram 嵌入表"),
+    ("mtp/", 88, "已写入原生 MTP 投机层"),
+    ("hc8", 90, "已生成 Hyper-Connection 量化表"),
+    ("vision/", 92, "已打包视觉投影模型"),
+    ("dspark/", 93, "已打包 DSpark 投机草稿"),
+    ("dfly", 93, "已打包 DFly 投机草稿"),
+    ("dflash2", 93, "已打包 DFlash 2 投机草稿"),
+    ("meta", 94, "正在写入元数据与校验摘要..."),
 ]
 
 
@@ -104,6 +107,17 @@ def resolve_gguf_inputs(gguf_args: list[str], ngram_arg: str | None) -> list[Pat
     return resolved
 
 
+def resolve_dflash2_dir(raw: str) -> Path:
+    p = Path(raw.strip()).resolve()
+    if p.is_file():
+        p = p.parent
+    if not p.is_dir():
+        die(f"找不到 DFlash 2 草稿目录：{p}")
+    if not (p / "config.json").is_file() or not (p / "model.safetensors").is_file():
+        die(f"DFlash 2 草稿目录缺少 config.json 或 model.safetensors：{p}")
+    return p
+
+
 def detect_architecture(first_gguf: Path) -> str:
     try:
         from gguf_reader import GGUFFile
@@ -114,7 +128,7 @@ def detect_architecture(first_gguf: Path) -> str:
         return ""
 
 
-def parse_section_progress(line: str, current_pct: int) -> tuple[int, str] | None:
+def parse_section_progress(line: str, current_pct: int, cap_pct: int) -> tuple[int, str] | None:
     m = SECTION_REPORT_RE.match(line)
     if not m:
         return None
@@ -122,91 +136,11 @@ def parse_section_progress(line: str, current_pct: int) -> tuple[int, str] | Non
     size_gib = m.group(2)
     for prefix, pct, label in SECTION_PROGRESS:
         if sec_name == prefix or (prefix.endswith("/") and sec_name.startswith(prefix)):
-            return max(current_pct, pct), f"{label} ({sec_name}, {size_gib} GiB)"
-    return max(current_pct, min(97, current_pct + 1)), f"已写入分区 {sec_name} ({size_gib} GiB)"
+            return max(current_pct, min(cap_pct, pct)), f"{label} ({sec_name}, {size_gib} GiB)"
+    return max(current_pct, min(cap_pct, current_pct + 1)), f"已写入分区 {sec_name} ({size_gib} GiB)"
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description="CookLLM GGUF -> Basalt (.basalt) converter wrapper")
-    ap.add_argument("--gguf", action="append", required=True, help="Source GGUF shard(s)")
-    ap.add_argument("--out", required=True, help="Target .basalt output path")
-    ap.add_argument("--ngram", default="", help="Optional standalone N-gram / Engram GGUF shard")
-    ap.add_argument("--mmproj", default="", help="Optional vision projector GGUF (mmproj)")
-    ap.add_argument("--no-vision", action="store_true", help="Omit vision projector section")
-    ap.add_argument("--sections-from", default="", help="Optional BASE.basalt to reuse vision/drafter/engram sections")
-    ap.add_argument("--hf-dir", default="", help="Optional HF directory with config.json and LICENSE (hy_v4_flash)")
-    ap.add_argument("--dspark", default="", help="Optional DSpark drafter GGUF (deepseek41)")
-    ap.add_argument("--name", default="", help="Display name stored in pack metadata")
-    ap.add_argument("--compat-bf16", action="store_true", help="Convert non-native small projections to BF16")
-    ap.add_argument("--force", action="store_true", help="Overwrite existing output file")
-    args = ap.parse_args()
-
-    if not BASALT_CONVERT_PY.is_file():
-        die(f"转换整合包缺少 Basalt 转换脚本：{BASALT_CONVERT_PY}")
-
-    gguf_inputs = resolve_gguf_inputs(args.gguf, args.ngram)
-    out_path = Path(args.out).resolve()
-    if out_path.exists() and not args.force:
-        die(f"输出文件已存在：{out_path}")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-
-    emit_progress("prepare", 3, 0, 0, "正在校验 GGUF 架构与分卷...")
-    src_arch = detect_architecture(gguf_inputs[0])
-    arch_lower = src_arch.lower()
-    supported_gguf_archs = {"qwen4exp", "deepseek41", "hy_v4_flash", "glm5-next", "inkling2_loop", "inkling2"}
-    if arch_lower not in supported_gguf_archs:
-        die(
-            f"Basalt GGUF 转换暂不支持架构「{src_arch or '未知'}」"
-            f"（当前支持 qwen4exp / deepseek41 / hy_v4_flash / glm5-next / inkling2_loop）"
-        )
-
-    cmd = [sys.executable, "-u", str(BASALT_CONVERT_PY)]
-    for p in gguf_inputs:
-        cmd.extend(["--gguf", str(p)])
-    cmd.extend(["--out", str(out_path)])
-
-    if args.name.strip():
-        cmd.extend(["--name", args.name.strip()])
-    if args.force:
-        cmd.append("--force")
-
-    sections_from = args.sections_from.strip()
-    mmproj = args.mmproj.strip()
-    hf_dir = args.hf_dir.strip()
-    dspark = args.dspark.strip()
-
-    if sections_from:
-        sf_path = Path(sections_from).resolve()
-        if not sf_path.is_file():
-            die(f"找不到复用参考包 BASE.basalt：{sf_path}")
-        cmd.extend(["--sections-from", str(sf_path)])
-    else:
-        if mmproj:
-            mm_path = Path(mmproj).resolve()
-            if not mm_path.is_file():
-                die(f"找不到视觉投影模型：{mm_path}")
-            cmd.extend(["--mmproj", str(mm_path)])
-        elif args.no_vision or arch_lower == "qwen4exp":
-            cmd.append("--no-vision")
-        if dspark and arch_lower == "deepseek41":
-            ds_path = Path(dspark).resolve()
-            if not ds_path.is_file():
-                die(f"找不到 DSpark 草稿模型：{ds_path}")
-            cmd.extend(["--dspark", str(ds_path)])
-
-    if arch_lower == "hy_v4_flash":
-        if not hf_dir or not Path(hf_dir).is_dir():
-            die("Hy4-flash 转换需要通过 --hf-dir 提供包含 config.json 和 LICENSE 的官方仓库目录")
-        cmd.extend(["--hf-dir", str(Path(hf_dir).resolve())])
-
-    if args.compat_bf16 and arch_lower not in ("inkling2_loop", "inkling2"):
-        cmd.append("--compat-bf16")
-
-    env = os.environ.copy()
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
-
-    emit_progress("prepare", 6, 0, 0, f"启动 Basalt 转换引擎（架构 {src_arch}，共 {len(gguf_inputs)} 个分卷）...")
+def run_child(cmd: list[str], env: dict[str, str], on_stdout=None) -> tuple[int, list[str]]:
     proc = subprocess.Popen(
         cmd,
         cwd=str(BUNDLE_ROOT),
@@ -246,12 +180,129 @@ def main() -> None:
     err_thread = threading.Thread(target=_read_stderr, daemon=True)
     err_thread.start()
 
-    last_pct = 6
     assert proc.stdout is not None
     for raw_line in proc.stdout:
         line = raw_line.rstrip("\r\n")
         if line:
             print(line, flush=True)
+        if on_stdout is not None:
+            on_stdout(line)
+
+    ret = proc.wait()
+    err_thread.join(timeout=5)
+    return ret, stderr_lines
+
+
+def extract_error(stderr_lines: list[str], ret: int, fallback_prefix: str) -> str:
+    for l in reversed(stderr_lines):
+        if l.startswith("convert:"):
+            return l[len("convert:"):].strip()
+    for l in reversed(stderr_lines):
+        if not l.startswith("WARNING:"):
+            return l
+    return f"{fallback_prefix}（退出码 {ret}）"
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="CookLLM GGUF -> Basalt (.basalt) converter wrapper")
+    ap.add_argument("--gguf", action="append", required=True, help="Source GGUF shard(s)")
+    ap.add_argument("--out", required=True, help="Target .basalt output path")
+    ap.add_argument("--ngram", default="", help="Optional standalone N-gram / Engram GGUF shard")
+    ap.add_argument("--mmproj", default="", help="Optional vision projector GGUF (mmproj)")
+    ap.add_argument("--no-vision", action="store_true", help="Omit vision projector section")
+    ap.add_argument("--sections-from", default="", help="Optional BASE.basalt to reuse vision/drafter/engram sections")
+    ap.add_argument("--hf-dir", default="", help="Optional HF directory with config.json and LICENSE (hy_v4_flash)")
+    ap.add_argument("--dspark", default="", help="Optional DSpark drafter GGUF (deepseek41)")
+    ap.add_argument("--dflash2", default="", help="Optional DFlash 2 drafter directory (qwen4exp)")
+    ap.add_argument("--dfly", default="", help="Optional DFly 2 drafter safetensors file (hy_v4_flash)")
+    ap.add_argument("--name", default="", help="Display name stored in pack metadata")
+    ap.add_argument("--compat-bf16", action="store_true", help="Convert non-native small projections to BF16")
+    ap.add_argument("--force", action="store_true", help="Overwrite existing output file")
+    args = ap.parse_args()
+
+    if not BASALT_CONVERT_PY.is_file():
+        die(f"转换整合包缺少 Basalt 转换脚本：{BASALT_CONVERT_PY}")
+
+    gguf_inputs = resolve_gguf_inputs(args.gguf, args.ngram)
+    out_path = Path(args.out).resolve()
+    if out_path.exists() and not args.force:
+        die(f"输出文件已存在：{out_path}")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    emit_progress("prepare", 3, 0, 0, "正在校验 GGUF 架构与分卷...")
+    src_arch = detect_architecture(gguf_inputs[0])
+    arch_lower = src_arch.lower()
+    supported_gguf_archs = {"qwen4exp", "deepseek41", "hy_v4_flash", "glm5-next", "inkling2_loop", "inkling2"}
+    if arch_lower not in supported_gguf_archs:
+        die(
+            f"Basalt GGUF 转换暂不支持架构「{src_arch or '未知'}」"
+            f"（当前支持 qwen4exp / deepseek41 / hy_v4_flash / glm5-next / inkling2_loop）"
+        )
+
+    sections_from = args.sections_from.strip()
+    mmproj = args.mmproj.strip()
+    hf_dir = args.hf_dir.strip()
+    dspark = args.dspark.strip()
+    dflash2_dir: Path | None = None
+    dfly_path: Path | None = None
+
+    if not sections_from:
+        if args.dflash2.strip() and arch_lower == "qwen4exp":
+            dflash2_dir = resolve_dflash2_dir(args.dflash2)
+        if args.dfly.strip() and arch_lower == "hy_v4_flash":
+            dfly_path = Path(args.dfly.strip()).resolve()
+            if not dfly_path.is_file():
+                die(f"找不到 DFly 2 草稿权重文件：{dfly_path}")
+
+    cmd = [sys.executable, "-u", str(BASALT_CONVERT_PY)]
+    for p in gguf_inputs:
+        cmd.extend(["--gguf", str(p)])
+    cmd.extend(["--out", str(out_path)])
+
+    if args.name.strip():
+        cmd.extend(["--name", args.name.strip()])
+    if args.force:
+        cmd.append("--force")
+
+    if sections_from:
+        sf_path = Path(sections_from).resolve()
+        if not sf_path.is_file():
+            die(f"找不到复用参考包 BASE.basalt：{sf_path}")
+        cmd.extend(["--sections-from", str(sf_path)])
+    else:
+        if mmproj:
+            mm_path = Path(mmproj).resolve()
+            if not mm_path.is_file():
+                die(f"找不到视觉投影模型：{mm_path}")
+            cmd.extend(["--mmproj", str(mm_path)])
+        elif args.no_vision or arch_lower == "qwen4exp":
+            cmd.append("--no-vision")
+        if dspark and arch_lower == "deepseek41":
+            ds_path = Path(dspark).resolve()
+            if not ds_path.is_file():
+                die(f"找不到 DSpark 草稿模型：{ds_path}")
+            cmd.extend(["--dspark", str(ds_path)])
+
+    if arch_lower == "hy_v4_flash":
+        if not hf_dir or not Path(hf_dir).is_dir():
+            die("Hy4-flash 转换需要通过 --hf-dir 提供包含 config.json 和 LICENSE 的官方仓库目录")
+        cmd.extend(["--hf-dir", str(Path(hf_dir).resolve())])
+
+    if args.compat_bf16 and arch_lower not in ("inkling2_loop", "inkling2"):
+        cmd.append("--compat-bf16")
+
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    has_post_attach = bool(dflash2_dir or dfly_path)
+    main_cap = 92 if has_post_attach else 98
+    last_pct = 6
+
+    emit_progress("prepare", last_pct, 0, 0, f"启动 Basalt 转换引擎（架构 {src_arch}，共 {len(gguf_inputs)} 个分卷）...")
+
+    def _on_main_stdout(line: str) -> None:
+        nonlocal last_pct
         low = line.lower()
         if "reading the source ggufs" in low:
             last_pct = max(last_pct, 9)
@@ -260,34 +311,82 @@ def main() -> None:
             last_pct = max(last_pct, 12)
             emit_progress("convert", last_pct, 0, 0, "正在流式写入 .basalt 分区...")
         elif low.startswith("done:"):
-            last_pct = 100
-            emit_progress("finalize", 100, 0, 0, "Basalt 模型打包完成")
+            if has_post_attach:
+                last_pct = max(last_pct, 93)
+                emit_progress("finalize", last_pct, 0, 0, "主干 .basalt 打包完成，准备注入投机草稿层...")
+            else:
+                last_pct = 100
+                emit_progress("finalize", 100, 0, 0, "Basalt 模型打包完成")
         else:
-            parsed = parse_section_progress(line, last_pct)
+            parsed = parse_section_progress(line, last_pct, main_cap)
             if parsed is not None:
                 last_pct, msg = parsed
                 emit_progress("convert", last_pct, 0, 0, msg)
 
-    ret = proc.wait()
-    err_thread.join(timeout=5)
-
+    ret, stderr_lines = run_child(cmd, env, _on_main_stdout)
     if ret != 0:
-        err_msg = ""
-        for l in reversed(stderr_lines):
-            if l.startswith("convert:"):
-                err_msg = l[len("convert:"):].strip()
-                break
-        if not err_msg:
-            for l in reversed(stderr_lines):
-                if not l.startswith("WARNING:"):
-                    err_msg = l
-                    break
-        die(err_msg or f"Basalt 转换进程异常退出（退出码 {ret}）")
+        die(extract_error(stderr_lines, ret, "Basalt 转换进程异常退出"))
 
     if not out_path.is_file():
         die(f"转换进程已结束，但未找到生成的 .basalt 文件：{out_path}")
 
-    if last_pct < 100:
+    # Optional post-attach step: DFlash 2 (qwen4exp) or DFly 2 (hy_v4_flash)
+    if dflash2_dir is not None or dfly_path is not None:
+        undo_dir = out_path.with_name(f".{out_path.name}.{uuid.uuid4().hex[:8]}.undo")
+        if dflash2_dir is not None:
+            emit_progress("finalize", 95, 0, 0, "正在量化并注入 DFlash 2 投机草稿层...")
+            attach_cmd = [
+                sys.executable,
+                "-u",
+                str(BASALT_CONVERT_PY),
+                "--drafter",
+                str(dflash2_dir),
+                "--into",
+                str(out_path),
+                "--undo-dir",
+                str(undo_dir),
+            ]
+            label = "DFlash 2 草稿注入失败"
+        else:
+            emit_progress("finalize", 95, 0, 0, "正在注入 DFly 2 投机草稿层...")
+            attach_cmd = [
+                sys.executable,
+                "-u",
+                str(BASALT_CONVERT_PY),
+                "--dfly",
+                str(dfly_path),
+                "--into",
+                str(out_path),
+                "--undo-dir",
+                str(undo_dir),
+            ]
+            label = "DFly 2 草稿注入失败"
+
+        try:
+            a_ret, a_err = run_child(attach_cmd, env)
+            if a_ret != 0:
+                if undo_dir.exists():
+                    # Roll back pack if attach failed partway
+                    run_child(
+                        [
+                            sys.executable,
+                            "-u",
+                            str(BASALT_CONVERT_PY),
+                            "--roll-back",
+                            "--into",
+                            str(out_path),
+                            "--undo-dir",
+                            str(undo_dir),
+                        ],
+                        env,
+                    )
+                die(extract_error(a_err, a_ret, label))
+        finally:
+            if undo_dir.exists():
+                shutil.rmtree(undo_dir, ignore_errors=True)
+
+        emit_progress("finalize", 100, 0, 0, "Basalt 模型及投机草稿打包完成")
+    elif last_pct < 100:
         emit_progress("finalize", 100, 0, 0, "Basalt 模型打包完成")
 
 
