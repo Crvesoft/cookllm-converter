@@ -10,7 +10,7 @@
     2. Shared CPU-only PyTorch (`torch`), `numpy`, `gguf`, `safetensors`, and `regex` wheels
     3. `iamwavecut/ninfer-all` (pinned commit `7ca9e879ab27ce3bc2067d202ec1e0bc444c4f18`,
        supporting Qwen4-35B-A3B MoE `qwen4_gguf` and Qwen3.5/3.6/3.8 Dense)
-    4. `jesdga95/basalt` (pinned commit `b22da876652c0fa68bf5487b723d495541def986`,
+    4. `jesdga95/basalt` (pinned commit `4d9388dd5d26d604ef332b501b14eac6a0515874`, v0.7.3+,
        supporting GGUF -> `.basalt` for `qwen4exp`, `deepseek41`, `hy_v4_flash`, `glm5-next`, `inkling2`)
     5. CookLLM wrappers: `cookllm_convert.py`, `cookllm_dense_gguf.py`, and `cookllm_convert_basalt.py`
 
@@ -19,7 +19,7 @@
     - `cookllm-converter-win-x64.zip.sha256`
 #>
 param(
-  [string]$Version = "v1.2.1",
+  [string]$Version = "v1.2.4",
   [string]$OutDir = ".\dist-converter",
   [string]$PythonVersion = "3.11.9",
   [string]$TorchIndexUrl = "https://download.pytorch.org/whl/cpu"
@@ -30,7 +30,7 @@ $ProgressPreference = "SilentlyContinue"
 
 $NinferAllCommit = "7ca9e879ab27ce3bc2067d202ec1e0bc444c4f18"
 $NinferAllRepo = "https://github.com/iamwavecut/ninfer-all.git"
-$BasaltCommit = "b22da876652c0fa68bf5487b723d495541def986"
+$BasaltCommit = "4d9388dd5d26d604ef332b501b14eac6a0515874"
 $BasaltRepo = "https://github.com/jesdga95/basalt.git"
 $PythonEmbedUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
 $GetPipUrl = "https://bootstrap.pypa.io/get-pip.py"
@@ -167,7 +167,7 @@ if ($LASTEXITCODE -ne 0) { throw "Upstream basalt convert.py --help failed" }
 & $PyExe -I -c "import sys; sys.path.insert(0, r'$StageDir'); import numpy as np, torch, gguf, safetensors.torch, regex, cookllm_dense_gguf; cookllm_dense_gguf.register(); from tools.artifact.writer import ArtifactWriter; from tools.convert import gguf_blocks, qwen4_exp_gguf, qwen4_exp_ngram, proposal, resources, __main__; assert 'qwen3_5_dense_gguf' in gguf_blocks.RECIPES; assert 'qwen3_8_27b_gguf' in gguf_blocks.RECIPES; assert 'qwen4_gguf' in qwen4_exp_gguf.RECIPES; assert proposal.DEFAULT_RANKING.is_file(); assert proposal.DEFAULT_INCLUDE.is_file(); inc = proposal.load_include('auto', proposal.DEFAULT_RANKING); assert len(inc) > 0; counts = np.fromfile(proposal.DEFAULT_RANKING, dtype='<i8', count=248320); assert counts.size == 248320; print('Verified NInfer recipes:', sorted(gguf_blocks.RECIPES), sorted(qwen4_exp_gguf.RECIPES), 'include:', len(inc))"
 if ($LASTEXITCODE -ne 0) { throw "NInfer bundle import smoke check failed" }
 
-& $PyExe -I -c "import sys; sys.path.insert(0, r'$BasaltConvertDest'); sys.path.insert(0, r'$BasaltToolsDest'); import arch, model_sections, hc8, inkling2_gguf, pack_vision, model_file, gguf_reader, gguf_writer, ggufq, tokenizer; assert arch.for_architecture('qwen4exp').name == 'qwen4exp'; assert arch.for_architecture('deepseek41').name == 'deepseek41'; assert arch.for_architecture('hy_v4_flash').name == 'hy4flash'; assert arch.for_architecture('glm5-next').name == 'glm5next'; print('Verified Basalt arches:', sorted(arch.REGISTRY))"
+& $PyExe -I -c "import sys; sys.path.insert(0, r'$BasaltConvertDest'); sys.path.insert(0, r'$BasaltToolsDest'); import arch, model_sections, hc8, inkling2_gguf, pack_vision, dmtp_attach, model_file, gguf_reader, gguf_writer, ggufq, tokenizer; assert arch.for_architecture('qwen4exp').name == 'qwen4exp'; assert arch.for_architecture('deepseek41').name == 'deepseek41'; assert arch.for_architecture('hy_v4_flash').name == 'hy4flash'; assert arch.for_architecture('glm5-next').name == 'glm5next'; print('Verified Basalt arches:', sorted(arch.REGISTRY))"
 if ($LASTEXITCODE -ne 0) { throw "Basalt bundle import smoke check failed" }
 
 $Manifest = @{

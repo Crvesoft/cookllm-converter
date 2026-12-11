@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release tag version (e.g. v1.2.1)'
+        description: 'Release tag version (e.g. v1.2.4)'
         required: true
-        default: 'v1.2.1'
+        default: 'v1.2.4'
         type: string
 
 permissions:
@@ -62,7 +62,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Isolated NInfer bundle import verification failed" }
           $basaltTools = Join-Path $extractDir "basalt\tools"
           $basaltConv = Join-Path $basaltTools "convert"
-          & $py -I -c "import sys; sys.path.insert(0, r'$basaltConv'); sys.path.insert(0, r'$basaltTools'); import arch, model_sections, hc8, inkling2_gguf, pack_vision, model_file, gguf_reader, gguf_writer, ggufq, tokenizer; assert arch.for_architecture('qwen4exp').name == 'qwen4exp'; assert arch.for_architecture('deepseek41').name == 'deepseek41'; assert arch.for_architecture('hy_v4_flash').name == 'hy4flash'; assert arch.for_architecture('glm5-next').name == 'glm5next'; print('BASALT OK:', sorted(arch.REGISTRY))"
+          & $py -I -c "import sys; sys.path.insert(0, r'$basaltConv'); sys.path.insert(0, r'$basaltTools'); import arch, model_sections, hc8, inkling2_gguf, pack_vision, dmtp_attach, model_file, gguf_reader, gguf_writer, ggufq, tokenizer; assert arch.for_architecture('qwen4exp').name == 'qwen4exp'; assert arch.for_architecture('deepseek41').name == 'deepseek41'; assert arch.for_architecture('hy_v4_flash').name == 'hy4flash'; assert arch.for_architecture('glm5-next').name == 'glm5next'; print('BASALT OK:', sorted(arch.REGISTRY))"
           if ($LASTEXITCODE -ne 0) { throw "Isolated Basalt bundle import verification failed" }
 
       - name: Create or update GitHub Release
@@ -92,7 +92,7 @@ jobs:
             "- **NInfer v3 (``.ninfer``)**: Qwen4-35B-A3B / Qwen3.8-Flash-Next (MoE, ``qwen4_gguf``) + Qwen3.5 / Qwen3.6 / Qwen3.8 Dense (``qwen3_8_27b_gguf`` / ``qwen3_5_dense_gguf``)"
             "- **Basalt (``.basalt``)**: Qwen4-35B-A3B / Qwen3.8-Flash-Next (``qwen4exp``), DeepSeek-V4.1-Flash (``deepseek41``), Hy4-flash (``hy_v4_flash``), GLM-5.3-Flash (``glm5-next``), Inkling 2 (``inkling2_loop``)"
             "- Shared Embedded Runtime: Python 3.11.9 + CPU PyTorch + numpy + gguf + safetensors + regex"
-            "- Upstreams: ``iamwavecut/ninfer-all`` (``7ca9e87``) + ``jesdga95/basalt`` (``b22da87``)"
+            "- Upstreams: ``iamwavecut/ninfer-all`` (``7ca9e87``) + ``jesdga95/basalt`` (``4d9388d``, v0.7.3+)"
             "- Integrity: verify ``cookllm-converter-win-x64.zip`` with ``cookllm-converter-win-x64.zip.sha256``"
           ) | Set-Content -Path $notesFile -Encoding utf8
 

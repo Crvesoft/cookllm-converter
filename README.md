@@ -11,7 +11,7 @@ Both converters share a single embedded Python runtime, keeping the bundle compa
 
 - **Shared Embedded Python 3.11.9 (Windows x64)** with CPU-only `torch`, `numpy`, `gguf`, `safetensors`, and `regex`
 - **Upstream NInfer Converter**: `iamwavecut/ninfer-all` (pinned commit `7ca9e87`) + `cookllm_dense_gguf.py` + `cookllm_convert.py`
-- **Upstream Basalt Converter**: `jesdga95/basalt` (pinned commit `b22da87`) under `basalt/tools/` + `cookllm_convert_basalt.py`
+- **Upstream Basalt Converter**: `jesdga95/basalt` (pinned commit `4d9388d`, v0.7.3+) under `basalt/tools/` + `cookllm_convert_basalt.py`
 
 ## Usage
 
